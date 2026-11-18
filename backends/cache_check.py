@@ -99,10 +99,7 @@ def main() -> None:
     args = ap.parse_args()
     base = args.url.rstrip("/")
 
-    # Runs one untimed MISS + HIT pair first. The GPU compiles kernels on first use, and
-    # long prefills use different kernels than short inputs, so a tiny "Hello" isn't
-    # enough; the warm-up has to exercise both a long prefill and a short follow-up.
-    # Trial id -1 gives it its own prefix, so it can't share cache with trial 0.
+    # Runs one untimed MISS + HIT pair first to warm up the GPU
     print(f"Server: {base}")
     print("Warming up with one untimed long-prompt trial (first runs compile GPU kernels)...")
     warm_prefix = build_prefix(base, args.prefix_tokens, -1)
@@ -122,7 +119,8 @@ def main() -> None:
         hit_ms.append(h_s * 1000)
         rows.append((t, n_prefix, m_s * 1000, m_tim, h_s * 1000, h_tim))
 
-    # prompt_n is total number of tokens processed, cache_n is number of tokens in cache processed
+    # prompt_n is the number of tokens server computed during prefill
+    # cache_n is number of tokens in cache processed
     print(f"\n{'trial':>5} {'prefix_tok':>10} | {'MISS ms':>8} {'prompt_n':>8} {'cache_n':>7} | "
           f"{'HIT ms':>7} {'prompt_n':>8} {'cache_n':>7}")
     print("-" * 78)
