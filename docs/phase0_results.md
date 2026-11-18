@@ -82,28 +82,32 @@ Each test uses prefixes that start with a unique `[Session N]` header, so a "mis
 
 | Prompt tokens | Miss (ms) | Prefill tok/s | Cached on hit | Hit (ms) |
 |---|---|---|---|---|
-| 274 | 127.6 | 2,172 | 270 | 20.2 |
-| 520 | 233.6 | 2,246 | 516 | 21.4 |
-| 1,021 | 460.6 | 2,231 | 1,017 | 22.7 |
-| 2,024 | 976.7 | 2,090 | 2,020 | 28.6 |
-| 3,019 | 1,592.2 | 1,908 | 3,015 | 40.0 |
+| 274 | 128.0 | 2,167 | 270 | 20.3 |
+| 520 | 234.0 | 2,241 | 516 | 21.4 |
+| 1,021 | 464.0 | 2,215 | 1,017 | 25.0 |
+| 2,024 | 965.5 | 2,109 | 2,020 | 25.3 |
+| 3,019 | 1,509.4 | 2,010 | 3,015 | 29.8 |
 
 | Output tokens | Context | ms per output token |
 |---|---|---|
-| 128 | 250 | 8.13 |
-| 128 | 3,000 | 8.86 |
+| 128 | 250 | 8.43 |
+| 128 | 3,000 | 8.85 |
 
 ### Findings
 
-- **Prefill is superlinear.** Throughput drops from ~2,250 to ~1,900 tok/s by 3K tokens, because attention compares each token with all earlier ones. A straight-line fit gave a meaningless negative intercept (−49 ms). A quadratic fits within ~3 ms at every length:
+- **Prefill is superlinear.** Throughput drops from ~2,240 to ~2,010 tok/s by 3K tokens, because attention compares each token with all earlier ones. A straight-line fit (from an earlier version of the script) gave a meaningless negative intercept (−49 ms). A quadratic fits well:
 
   ```
-  miss_ms ≈ 23 + 0.378·n + 4.7e-5·n²      (n = tokens computed; R² > 0.9999 on medians)
+  miss_ms ≈ 11.7 + 0.4137·n + 2.836e-5·n²      (n = tokens computed; R² = 0.9998)
   ```
 
-- **Hits aren't free, and grow with cached length:** ~17–19 ms + ~0.007 ms per cached token. Only a few ms of that is computing the new tokens; the rest is likely server-side handling of the long prompt plus the first decode step.
-- **Decode** is ~8 ms per output token, rising slightly with context.
+- **Hits aren't free, and grow slightly with cached length:** `hit_ms ≈ 19.3 + 0.0043 × cached tokens`, but noisy (R² = 0.66). At 20–30 ms, a few ms of jitter is a large fraction. Only a few ms is computing the new tokens; the rest is likely server-side handling of the long prompt plus the first decode step.
+- **Decode** is ~8.4 ms per output token, rising slightly with context: `ms_per_token ≈ 8.39 + 0.000154 × context tokens`.
 - **Network overhead is negligible:** client-measured time is within 1–10 ms of the server's own prefill time, so client TTFT is a fair metric.
+
+### Run-to-run variation
+
+An earlier calibration run (same setup) gave miss times within ~1% up to 2K tokens, but 1,592 ms at 3K (5% higher) and a 40.0 ms hit at 3K (vs. 29.8 ms). Its quadratic coefficients differed noticeably (`23 + 0.378·n + 4.7e-5·n²`) while predicting nearly the same curve: with 5 lengths, the linear and quadratic terms trade off, so **individual coefficients aren't meaningful, only the fitted curve is.** Hit-cost differences don't affect routing comparisons, since hits (~20–30 ms) are small next to misses (100–1,500 ms).
 
 ### Simulator latency model
 
@@ -121,5 +125,4 @@ Parameters are written to the `model` section of the calibration JSON by `cache_
 ## Open items
 
 - [ ] Record the llama.cpp build in the Setup table
-- [ ] Re-run `--calibrate` with the updated script so the JSON includes the `model` section (the saved file predates it)
 - [ ] Build the simulated replica and validate it against these results
