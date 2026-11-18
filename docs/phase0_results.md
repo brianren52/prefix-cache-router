@@ -8,7 +8,7 @@ Checks run before building the router: does prefix caching work on this hardware
 |---|---|
 | Machine | Apple M2 (4 performance + 4 efficiency cores), 8 GB unified memory |
 | Model | Qwen2.5-0.5B-Instruct, GGUF Q4_K_M |
-| Server | llama.cpp `llama-server`, build: _TODO, fill in from `llama-server --version`_ |
+| Server | llama.cpp `llama-server` 1.0.0 (build 12359, commit `b1b770d90`), installed via Homebrew |
 | Server flags | `-c 4096 -np 1` (one slot, 4K context), Metal GPU unless noted |
 | Request settings | `temperature: 0`, `cache_prompt: true`, `n_predict: 1` for TTFT tests |
 | Scripts | [backends/cache_check.py](../backends/cache_check.py), [backends/replica_check.py](../backends/replica_check.py), [backends/launch_replicas.sh](../backends/launch_replicas.sh) |
@@ -124,5 +124,4 @@ Parameters are written to the `model` section of the calibration JSON by `cache_
 
 ## Open items
 
-- [ ] Record the llama.cpp build in the Setup table
 - [ ] Build the simulated replica and validate it against these results
