@@ -206,16 +206,19 @@ def run_calibration(base: str, lengths: list[int], reps: int, decode_tokens: int
     print("-" * 52)
     decode = {}
     for n in sorted({lengths[0], lengths[-1]}):
-        per_tok = []
+        per_tok, counts, durations = [], [], []
         for _ in range(reps):
             trial_id += 1
             _, tim = complete(base, build_prefix(base, n, trial_id) + Q1,
                               n_predict=decode_tokens, ignore_eos=True)
             pn, pms = tim.get("predicted_n", 0), tim.get("predicted_ms", float("nan"))
+            counts.append(pn)
+            durations.append(pms)
             per_tok.append(pms / pn if pn else float("nan"))
         ms_tok = statistics.median(per_tok)
         decode[n] = {"ms_per_token": ms_tok, "tok_per_s": 1000 / ms_tok}
-        print(f"{n:>7} | {pn:>11} {pms:>9.1f} {ms_tok:>8.2f} {1000 / ms_tok:>6.0f}")
+        print(f"{n:>7} | {int(statistics.median(counts)):>11} {statistics.median(durations):>9.1f} "
+              f"{ms_tok:>8.2f} {1000 / ms_tok:>6.0f}")
 
     return {
         "server": base,
