@@ -1,15 +1,21 @@
 """Phase 0 sanity check: does prefix caching actually speed up TTFT on one llama-server?
 
-For each trial:
+Default mode - for each trial:
   1. MISS: send [unique long prefix][question A]  -> whole prompt must be prefilled
   2. HIT:  send [same prefix][question B]          -> prefix should come from KV cache
 
 Each trial uses a prefix that starts differently, so the MISS request can never be
 served from an earlier trial's cache.
 
+--calibrate mode - measures the numbers the simulated replica needs:
+  - prefill time vs. prompt length (is it linear? what's the fixed overhead?)
+  - hit time vs. cached context length (does a long cached prefix still cost something?)
+  - decode time per output token, at a short and a long context
+
 Usage:
     llama-server -m models/qwen2.5-0.5b-instruct-q4_k_m.gguf --port 8081 -c 4096 -np 1
     python3 backends/cache_check.py --prefix-tokens 2000 --trials 5
+    python3 backends/cache_check.py --calibrate --out docs/calibration_gpu.json
 
 Standard library only; no installs needed.
 """
@@ -31,6 +37,8 @@ ACTIONS = [
     "summarize the relevant policy in plain language for",
     "offer a link to the help center article on",
 ]
+Q1 = "User: How do I return a damaged item?\nAssistant:"
+Q2 = "User: Can I change my shipping address?\nAssistant:"
 
 
 def post(url: str, payload: dict) -> dict:
@@ -48,14 +56,20 @@ def count_tokens(base: str, text: str) -> int:
 
 
 def build_prefix(base: str, target_tokens: int, trial: int) -> str:
-    """Deterministic, non-repetitive 'system prompt' of roughly target_tokens tokens.
+    """Deterministic, non-repetitive 'system prompt' of at least target_tokens tokens.
 
     The trial number goes first so every trial's prefix differs at token 0.
+    Lines are added 20 at a time, then trimmed back to the shortest version that
+    still reaches the target, so the result lands close to target_tokens.
     """
     header = (
         f"[Session {trial}] You are a customer support assistant for an online store. "
         "Follow these rules carefully:\n"
     )
+
+    def render(ls: list[str]) -> str:
+        return header + "\n".join(ls) + "\n\n"
+
     lines: list[str] = []
     i = 0
     while True:
@@ -64,23 +78,27 @@ def build_prefix(base: str, target_tokens: int, trial: int) -> str:
             action = ACTIONS[(i // len(TOPICS)) % len(ACTIONS)]
             lines.append(f"Rule {i + 1}: You must {action} {topic} (case {i * 7 % 101}).")
             i += 1
-        text = header + "\n".join(lines) + "\n\n"
-        if count_tokens(base, text) >= target_tokens:
-            return text
+        if count_tokens(base, render(lines)) >= target_tokens:
+            while len(lines) > 1 and count_tokens(base, render(lines[:-1])) >= target_tokens:
+                lines.pop()
+            return render(lines)
 
 
-def complete(base: str, prompt: str) -> tuple[float, dict]:
+def complete(base: str, prompt: str, n_predict: int = 1, ignore_eos: bool = False) -> tuple[float, dict]:
     """Send one request; return (client-measured seconds, server timings).
 
-    n_predict=1 means the request ends right after the first token, so client
+    With n_predict=1 the request ends right after the first token, so client
     latency is a good stand-in for TTFT without needing streaming.
+    ignore_eos=True forces exactly n_predict output tokens (for decode timing).
     """
     payload = {
         "prompt": prompt,
-        "n_predict": 1,
+        "n_predict": n_predict,
         "temperature": 0,
         "cache_prompt": True,
     }
+    if ignore_eos:
+        payload["ignore_eos"] = True
     start = time.perf_counter()
     resp = post(f"{base}/completion", payload)
     elapsed = time.perf_counter() - start
@@ -91,29 +109,23 @@ def complete(base: str, prompt: str) -> tuple[float, dict]:
     return elapsed, timings
 
 
-def main() -> None:
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--url", default="http://localhost:8081")
-    ap.add_argument("--prefix-tokens", type=int, default=2000)
-    ap.add_argument("--trials", type=int, default=5)
-    args = ap.parse_args()
-    base = args.url.rstrip("/")
-
+def warm_up(base: str, prefix_tokens: int) -> None:
     # Runs one untimed MISS + HIT pair first to warm up the GPU
-    print(f"Server: {base}")
     print("Warming up with one untimed long-prompt trial (first runs compile GPU kernels)...")
-    warm_prefix = build_prefix(base, args.prefix_tokens, -1)
-    complete(base, warm_prefix + "User: How do I return a damaged item?\nAssistant:")
-    complete(base, warm_prefix + "User: Can I change my shipping address?\nAssistant:")
+    warm_prefix = build_prefix(base, prefix_tokens, -1)
+    complete(base, warm_prefix + Q1)
+    complete(base, warm_prefix + Q2)
 
+
+def run_cache_check(base: str, prefix_tokens: int, trials: int) -> None:
     # Loop over every trial to get the ms for cache miss, hit and other stats
     miss_ms, hit_ms, rows = [], [], []
-    for t in range(args.trials):
-        prefix = build_prefix(base, args.prefix_tokens, t)
+    for t in range(trials):
+        prefix = build_prefix(base, prefix_tokens, t)
         n_prefix = count_tokens(base, prefix)
 
-        m_s, m_tim = complete(base, prefix + "User: How do I return a damaged item?\nAssistant:")
-        h_s, h_tim = complete(base, prefix + "User: Can I change my shipping address?\nAssistant:")
+        m_s, m_tim = complete(base, prefix + Q1)
+        h_s, h_tim = complete(base, prefix + Q2)
 
         miss_ms.append(m_s * 1000)
         hit_ms.append(h_s * 1000)
@@ -137,6 +149,111 @@ def main() -> None:
     if "cache_n" not in rows[0][5]:
         print("\nNote: server didn't report 'cache_n'. Raw timings from the last HIT request:")
         print(json.dumps(rows[-1][5], indent=2))
+
+
+def run_calibration(base: str, lengths: list[int], reps: int, decode_tokens: int) -> dict:
+    trial_id = 2000  # separate id range from the cache check, so prefixes never collide
+
+    # --- Prefill vs. prompt length, and hit cost vs. cached length ---
+    print("\n=== Prefill and hit cost vs. prompt length ===")
+    print(f"{'target':>6} | {'prompt_n':>8} {'miss ms':>8} {'server ms':>9} {'prefill tok/s':>13} | "
+          f"{'cached':>6} {'hit ms':>7}")
+    print("-" * 72)
+    xs, ys = [], []  # (uncached tokens, client miss ms) for the linear fit
+    by_len = {}
+    for n in lengths:
+        miss, server, tps, hit, cached = [], [], [], [], []
+        for _ in range(reps):
+            trial_id += 1
+            prefix = build_prefix(base, n, trial_id)
+            m_s, m_tim = complete(base, prefix + Q1)
+            h_s, h_tim = complete(base, prefix + Q2)
+
+            computed = m_tim.get("prompt_n", 0)
+            xs.append(computed)
+            ys.append(m_s * 1000)
+            miss.append(m_s * 1000)
+            server.append(m_tim.get("prompt_ms", float("nan")))
+            tps.append(m_tim.get("prompt_per_second", float("nan")))
+            hit.append(h_s * 1000)
+            cached.append(h_tim.get("cache_n", 0))
+        row = {
+            "prompt_tokens": int(statistics.median(xs[-reps:])),
+            "miss_ms": statistics.median(miss),
+            "server_prefill_ms": statistics.median(server),
+            "prefill_tok_per_s": statistics.median(tps),
+            "cached_tokens_on_hit": int(statistics.median(cached)),
+            "hit_ms": statistics.median(hit),
+        }
+        by_len[n] = row
+        print(f"{n:>6} | {row['prompt_tokens']:>8} {row['miss_ms']:>8.1f} {row['server_prefill_ms']:>9.1f} "
+              f"{row['prefill_tok_per_s']:>13.0f} | {row['cached_tokens_on_hit']:>6} {row['hit_ms']:>7.1f}")
+
+    slope, intercept = statistics.linear_regression(xs, ys)
+    r2 = statistics.correlation(xs, ys) ** 2
+    first, last = by_len[lengths[0]], by_len[lengths[-1]]
+    print("-" * 72)
+    print(f"Linear fit: miss_ms ≈ {intercept:.1f} + {slope:.3f} × uncached_tokens   (R² = {r2:.4f})")
+    print(f"           → fixed overhead ≈ {intercept:.0f} ms, marginal rate ≈ {1000 / slope:.0f} tok/s")
+    print(f"Hit cost: {first['hit_ms']:.1f} ms with {first['cached_tokens_on_hit']} cached tokens, "
+          f"{last['hit_ms']:.1f} ms with {last['cached_tokens_on_hit']} cached tokens")
+    if r2 < 0.99:
+        print("Note: R² < 0.99, so prefill isn't cleanly linear here. Check the per-length tok/s column.")
+
+    # --- Decode speed at a short and a long context ---
+    print(f"\n=== Decode speed ({decode_tokens} output tokens, EOS ignored) ===")
+    print(f"{'context':>7} | {'predicted_n':>11} {'decode ms':>9} {'ms/token':>8} {'tok/s':>6}")
+    print("-" * 52)
+    decode = {}
+    for n in sorted({lengths[0], lengths[-1]}):
+        per_tok = []
+        for _ in range(reps):
+            trial_id += 1
+            _, tim = complete(base, build_prefix(base, n, trial_id) + Q1,
+                              n_predict=decode_tokens, ignore_eos=True)
+            pn, pms = tim.get("predicted_n", 0), tim.get("predicted_ms", float("nan"))
+            per_tok.append(pms / pn if pn else float("nan"))
+        ms_tok = statistics.median(per_tok)
+        decode[n] = {"ms_per_token": ms_tok, "tok_per_s": 1000 / ms_tok}
+        print(f"{n:>7} | {pn:>11} {pms:>9.1f} {ms_tok:>8.2f} {1000 / ms_tok:>6.0f}")
+
+    return {
+        "server": base,
+        "lengths": lengths,
+        "reps": reps,
+        "prefill_fit": {"overhead_ms": intercept, "ms_per_token": slope, "r2": r2},
+        "by_prompt_length": by_len,
+        "decode_by_context": decode,
+    }
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--url", default="http://localhost:8081")
+    ap.add_argument("--prefix-tokens", type=int, default=2000)
+    ap.add_argument("--trials", type=int, default=5)
+    ap.add_argument("--calibrate", action="store_true", help="run calibration instead of the cache check")
+    ap.add_argument("--lengths", default="250,500,1000,2000,3000",
+                    help="calibration prompt lengths; longest + decode tokens must fit in one slot's context")
+    ap.add_argument("--reps", type=int, default=3, help="calibration repetitions per length")
+    ap.add_argument("--decode-tokens", type=int, default=128)
+    ap.add_argument("--out", help="save calibration results to this JSON file")
+    args = ap.parse_args()
+    base = args.url.rstrip("/")
+
+    print(f"Server: {base}")
+    warm_up(base, args.prefix_tokens)
+
+    if not args.calibrate:
+        run_cache_check(base, args.prefix_tokens, args.trials)
+        return
+
+    lengths = sorted(int(x) for x in args.lengths.split(","))
+    results = run_calibration(base, lengths, args.reps, args.decode_tokens)
+    if args.out:
+        with open(args.out, "w") as f:
+            json.dump(results, f, indent=2)
+        print(f"\nSaved calibration to {args.out}")
 
 
 if __name__ == "__main__":

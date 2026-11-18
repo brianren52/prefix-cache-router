@@ -12,8 +12,11 @@
 #   CTX        context size per replica   (default 4096; split evenly across slots)
 #   SLOTS      parallel slots per replica (default 1)
 #   THREADS    CPU threads per replica    (default: llama-server's own default)
+#   EXTRA_ARGS any other llama-server flags, passed through as-is (default: none)
 #
-# Example: SLOTS=2 CTX=8192 backends/launch_replicas.sh start 4
+# Examples:
+#   SLOTS=2 CTX=8192 backends/launch_replicas.sh start 4
+#   THREADS=2 EXTRA_ARGS="-ngl 0" backends/launch_replicas.sh start 4   # CPU-only, 2 threads each
 
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -23,6 +26,7 @@ BASE_PORT=${BASE_PORT:-8081}
 CTX=${CTX:-4096}
 SLOTS=${SLOTS:-1}
 THREADS=${THREADS:-}
+EXTRA_ARGS=${EXTRA_ARGS:-}
 LOG_DIR=logs/replicas
 PID_FILE=$LOG_DIR/pids
 
@@ -38,11 +42,15 @@ start() {
   fi
   mkdir -p "$LOG_DIR"
 
-  echo "Starting $n replicas: ctx=$CTX slots=$SLOTS (=$((CTX / SLOTS)) tokens per slot) threads=${THREADS:-default}"
+  echo "Starting $n replicas: ctx=$CTX slots=$SLOTS (=$((CTX / SLOTS)) tokens per slot)" \
+    "threads=${THREADS:-default} extra=[${EXTRA_ARGS}]"
   for ((i = 0; i < n; i++)); do
     local port=$((BASE_PORT + i))
     local args=(-m "$MODEL" --host 127.0.0.1 --port "$port" -c "$CTX" -np "$SLOTS")
     [[ -n $THREADS ]] && args+=(-t "$THREADS")
+    # Unquoted on purpose: split "-ngl 0 --foo bar" into separate flags.
+    # shellcheck disable=SC2206
+    [[ -n $EXTRA_ARGS ]] && args+=($EXTRA_ARGS)
     nohup llama-server "${args[@]}" >"$LOG_DIR/replica-$port.log" 2>&1 &
     echo "$! $port" >>"$PID_FILE"
     echo "  replica $i: port $port, pid $!, log $LOG_DIR/replica-$port.log"
