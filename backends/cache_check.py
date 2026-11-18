@@ -151,6 +151,39 @@ def run_cache_check(base: str, prefix_tokens: int, trials: int) -> None:
         print(json.dumps(rows[-1][5], indent=2))
 
 
+def fit_quadratic(xs: list[float], ys: list[float]) -> tuple[float, float, float, float]:
+    """Least-squares fit of y = a + b*x + c*x^2. Returns (a, b, c, r2).
+
+    Prefill isn't linear in prompt length (attention compares each token with
+    every earlier one), so a straight line gives a misleading, even negative,
+    intercept. Needs at least 3 distinct x values.
+    """
+    def s(k: int) -> float:
+        return sum(x ** k for x in xs)
+
+    def t(k: int) -> float:
+        return sum(y * x ** k for x, y in zip(xs, ys))
+
+    # Normal equations, solved by Gaussian elimination (3x3, no numpy needed).
+    m = [[s(0), s(1), s(2), t(0)],
+         [s(1), s(2), s(3), t(1)],
+         [s(2), s(3), s(4), t(2)]]
+    for i in range(3):
+        for j in range(i + 1, 3):
+            f = m[j][i] / m[i][i]
+            for k in range(i, 4):
+                m[j][k] -= f * m[i][k]
+    coef = [0.0, 0.0, 0.0]
+    for i in reversed(range(3)):
+        coef[i] = (m[i][3] - sum(m[i][k] * coef[k] for k in range(i + 1, 3))) / m[i][i]
+    a, b, c = coef
+
+    mean_y = statistics.fmean(ys)
+    ss_res = sum((y - (a + b * x + c * x * x)) ** 2 for x, y in zip(xs, ys))
+    ss_tot = sum((y - mean_y) ** 2 for y in ys)
+    return a, b, c, 1 - ss_res / ss_tot
+
+
 def run_calibration(base: str, lengths: list[int], reps: int, decode_tokens: int) -> dict:
     trial_id = 2000  # separate id range from the cache check, so prefixes never collide
 
@@ -159,7 +192,8 @@ def run_calibration(base: str, lengths: list[int], reps: int, decode_tokens: int
     print(f"{'target':>6} | {'prompt_n':>8} {'miss ms':>8} {'server ms':>9} {'prefill tok/s':>13} | "
           f"{'cached':>6} {'hit ms':>7}")
     print("-" * 72)
-    xs, ys = [], []  # (uncached tokens, client miss ms) for the linear fit
+    xs, ys = [], []  # (uncached tokens, client miss ms) for the prefill fit
+    hx, hy = [], []  # (cached tokens, client hit ms) for the hit-cost fit
     by_len = {}
     for n in lengths:
         miss, server, tps, hit, cached = [], [], [], [], []
@@ -177,6 +211,8 @@ def run_calibration(base: str, lengths: list[int], reps: int, decode_tokens: int
             tps.append(m_tim.get("prompt_per_second", float("nan")))
             hit.append(h_s * 1000)
             cached.append(h_tim.get("cache_n", 0))
+            hx.append(h_tim.get("cache_n", 0))
+            hy.append(h_s * 1000)
         row = {
             "prompt_tokens": int(statistics.median(xs[-reps:])),
             "miss_ms": statistics.median(miss),
@@ -189,16 +225,14 @@ def run_calibration(base: str, lengths: list[int], reps: int, decode_tokens: int
         print(f"{n:>6} | {row['prompt_tokens']:>8} {row['miss_ms']:>8.1f} {row['server_prefill_ms']:>9.1f} "
               f"{row['prefill_tok_per_s']:>13.0f} | {row['cached_tokens_on_hit']:>6} {row['hit_ms']:>7.1f}")
 
-    slope, intercept = statistics.linear_regression(xs, ys)
-    r2 = statistics.correlation(xs, ys) ** 2
-    first, last = by_len[lengths[0]], by_len[lengths[-1]]
+    pa, pb, pc, pr2 = fit_quadratic(xs, ys)
+    h_slope, h_base = statistics.linear_regression(hx, hy)
+    h_r2 = statistics.correlation(hx, hy) ** 2
     print("-" * 72)
-    print(f"Linear fit: miss_ms ≈ {intercept:.1f} + {slope:.3f} × uncached_tokens   (R² = {r2:.4f})")
-    print(f"           → fixed overhead ≈ {intercept:.0f} ms, marginal rate ≈ {1000 / slope:.0f} tok/s")
-    print(f"Hit cost: {first['hit_ms']:.1f} ms with {first['cached_tokens_on_hit']} cached tokens, "
-          f"{last['hit_ms']:.1f} ms with {last['cached_tokens_on_hit']} cached tokens")
-    if r2 < 0.99:
-        print("Note: R² < 0.99, so prefill isn't cleanly linear here. Check the per-length tok/s column.")
+    print(f"Miss fit: miss_ms ≈ {pa:.1f} + {pb:.4f}·n + {pc:.3e}·n²   (n = tokens computed, R² = {pr2:.4f})")
+    print(f"Hit fit:  hit_ms  ≈ {h_base:.1f} + {h_slope:.5f}·cached_tokens   (R² = {h_r2:.4f})")
+    if pr2 < 0.99:
+        print("Note: miss fit R² < 0.99. Check the per-length tok/s column for outliers.")
 
     # --- Decode speed at a short and a long context ---
     print(f"\n=== Decode speed ({decode_tokens} output tokens, EOS ignored) ===")
@@ -220,11 +254,38 @@ def run_calibration(base: str, lengths: list[int], reps: int, decode_tokens: int
         print(f"{n:>7} | {int(statistics.median(counts)):>11} {statistics.median(durations):>9.1f} "
               f"{ms_tok:>8.2f} {1000 / ms_tok:>6.0f}")
 
+    # Decode cost per token as a line through the short- and long-context points.
+    ctxs = sorted(decode)
+    d_lo, d_hi = decode[ctxs[0]]["ms_per_token"], decode[ctxs[-1]]["ms_per_token"]
+    d_slope = (d_hi - d_lo) / (ctxs[-1] - ctxs[0]) if len(ctxs) > 1 else 0.0
+    d_base = d_lo - d_slope * ctxs[0]
+    print(f"Decode fit: ms_per_token ≈ {d_base:.2f} + {d_slope:.6f}·context_tokens")
+
+    # Latency model for the simulated replica (s = cached, u = uncached, e = s + u):
+    #   ttft_ms   ≈ hit_base + hit_per_cached·s + prefill_linear·u + prefill_quad·(e² − s²)
+    #   decode_ms ≈ output_tokens × (decode_base + decode_per_context·e)
+    # With s = 0 this is the miss fit (hit_base stands in for its intercept);
+    # with large s and small u it reproduces the hit fit.
+    model = {
+        "hit_base_ms": h_base,
+        "hit_per_cached_ms": h_slope,
+        "prefill_linear_ms": pb,
+        "prefill_quad_ms": pc,
+        "decode_base_ms": d_base,
+        "decode_per_context_ms": d_slope,
+    }
+    print("\nSimulator model:")
+    print(f"  ttft_ms   ≈ {h_base:.1f} + {h_slope:.5f}·s + {pb:.4f}·u + {pc:.3e}·(e² − s²)")
+    print(f"  decode_ms ≈ output_tokens × ({d_base:.2f} + {d_slope:.6f}·e)")
+    print("  (s = cached tokens, u = uncached tokens, e = s + u)")
+
     return {
         "server": base,
         "lengths": lengths,
         "reps": reps,
-        "prefill_fit": {"overhead_ms": intercept, "ms_per_token": slope, "r2": r2},
+        "miss_fit": {"a_ms": pa, "b_ms_per_token": pb, "c_ms_per_token2": pc, "r2": pr2},
+        "hit_fit": {"base_ms": h_base, "ms_per_cached_token": h_slope, "r2": h_r2},
+        "model": model,
         "by_prompt_length": by_len,
         "decode_by_context": decode,
     }
