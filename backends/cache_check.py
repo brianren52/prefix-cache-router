@@ -99,10 +99,15 @@ def main() -> None:
     args = ap.parse_args()
     base = args.url.rstrip("/")
 
-    # Sends a throwaway request since the first request is slow as it needs to load GPU kernels
+    # Runs one untimed MISS + HIT pair first. The GPU compiles kernels on first use, and
+    # long prefills use different kernels than short inputs, so a tiny "Hello" isn't
+    # enough; the warm-up has to exercise both a long prefill and a short follow-up.
+    # Trial id -1 gives it its own prefix, so it can't share cache with trial 0.
     print(f"Server: {base}")
-    print("Warming up (first request loads GPU kernels and is not representative)...")
-    complete(base, "Hello")
+    print("Warming up with one untimed long-prompt trial (first runs compile GPU kernels)...")
+    warm_prefix = build_prefix(base, args.prefix_tokens, -1)
+    complete(base, warm_prefix + "User: How do I return a damaged item?\nAssistant:")
+    complete(base, warm_prefix + "User: Can I change my shipping address?\nAssistant:")
 
     # Loop over every trial to get the ms for cache miss, hit and other stats
     miss_ms, hit_ms, rows = [], [], []
