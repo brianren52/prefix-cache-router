@@ -1,0 +1,68 @@
+{
+  "server": "http://localhost:8081",
+  "lengths": [
+    250,
+    500,
+    1000,
+    2000,
+    3000
+  ],
+  "reps": 3,
+  "prefill_fit": {
+    "overhead_ms": -49.08296694965077,
+    "ms_per_token": 0.529334655575346,
+    "r2": 0.994757540440699
+  },
+  "by_prompt_length": {
+    "250": {
+      "prompt_tokens": 274,
+      "miss_ms": 127.57587502710521,
+      "server_prefill_ms": 126.206,
+      "prefill_tok_per_s": 2172.1207508878742,
+      "cached_tokens_on_hit": 270,
+      "hit_ms": 20.208291010931134
+    },
+    "500": {
+      "prompt_tokens": 520,
+      "miss_ms": 233.57083299197257,
+      "server_prefill_ms": 231.555,
+      "prefill_tok_per_s": 2245.6867698818855,
+      "cached_tokens_on_hit": 516,
+      "hit_ms": 21.4044590247795
+    },
+    "1000": {
+      "prompt_tokens": 1021,
+      "miss_ms": 460.64099995419383,
+      "server_prefill_ms": 457.645,
+      "prefill_tok_per_s": 2230.986900326672,
+      "cached_tokens_on_hit": 1017,
+      "hit_ms": 22.69566699396819
+    },
+    "2000": {
+      "prompt_tokens": 2024,
+      "miss_ms": 976.6894580097869,
+      "server_prefill_ms": 968.744,
+      "prefill_tok_per_s": 2090.335527239394,
+      "cached_tokens_on_hit": 2020,
+      "hit_ms": 28.634499991312623
+    },
+    "3000": {
+      "prompt_tokens": 3019,
+      "miss_ms": 1592.186624999158,
+      "server_prefill_ms": 1582.696,
+      "prefill_tok_per_s": 1907.5046629295834,
+      "cached_tokens_on_hit": 3015,
+      "hit_ms": 40.0329590192996
+    }
+  },
+  "decode_by_context": {
+    "250": {
+      "ms_per_token": 8.1263203125,
+      "tok_per_s": 123.05692632639503
+    },
+    "3000": {
+      "ms_per_token": 8.859734375,
+      "tok_per_s": 112.87020103240961
+    }
+  }
+}
