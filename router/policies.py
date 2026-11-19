@@ -8,8 +8,11 @@ Every policy implements:
 modify it; the server updates the counters.
 """
 
+import math
 import random
 from dataclasses import dataclass
+
+from router.radix import RadixIndex
 
 
 @dataclass
@@ -18,6 +21,16 @@ class ReplicaState:
     inflight: int = 0        # requests sent and not yet finished
     pending_chars: int = 0   # total prompt chars of in-flight requests (rough work estimate)
     routed: int = 0          # total requests routed here
+
+
+def load_cap(replicas: list[ReplicaState], eps: float) -> int:
+    """Max in-flight a replica may have *after* taking a new request.
+
+    Bounded loads (Mirrokni et al. 2017): no replica may exceed (1 + eps) times
+    the average load, counting the request being placed.
+    """
+    total = sum(r.inflight for r in replicas) + 1
+    return math.ceil((1 + eps) * total / len(replicas))
 
 
 class Policy:
@@ -58,4 +71,50 @@ class LeastLoaded(Policy):
         return self._least_loaded(replicas), 0
 
 
-POLICIES = {p.name: p for p in (RoundRobin, LeastLoaded)}
+class PrefixRadix(Policy):
+    """Prefix-cache-aware routing with a radix tree and load-penalized scoring.
+
+    For each replica under the load cap:
+        score = matched_chars / prompt_chars − lam × inflight
+    and the highest score wins (ties: less pending work, then random).
+
+    - lam = 1 means one queued request costs about as much as a full cache hit
+      saves. lam = 0 is pure cache affinity; large lam approaches least-loaded.
+    - Matches shorter than min_match_chars count as 0, so a short shared start
+      (e.g. a chat-template header) doesn't attract requests.
+    - capacity_chars models each replica's cache size (LRU over whole prompts),
+      so the tree forgets prefixes the replica has probably evicted.
+    """
+
+    name = "prefix_radix"
+
+    def __init__(self, n, lam=1.0, min_match_chars=200, load_eps=0.25, capacity_chars=None, **kw):
+        super().__init__(n, **kw)
+        self.lam, self.min_match, self.eps = lam, min_match_chars, load_eps
+        self.index = RadixIndex(n, capacity_chars=capacity_chars)
+
+    def choose(self, prompt, replicas):
+        matches = self.index.match(prompt)
+        cap = load_cap(replicas, self.eps)
+        best, best_key = None, None
+        for i, rep in enumerate(replicas):
+            if rep.inflight + 1 > cap:
+                continue
+            m = matches[i] if matches[i] >= self.min_match else 0
+            score = m / max(len(prompt), 1) - self.lam * rep.inflight
+            key = (score, -rep.pending_chars, self.rng.random())
+            if best_key is None or key > best_key:
+                best, best_key = i, key
+        if best is None:  # unreachable for eps >= 0, kept as a safety net
+            best = self._least_loaded(replicas)
+        # Record the prompt now, so a follow-up arriving before this request
+        # finishes is still steered here.
+        self.index.insert(prompt, best)
+        return best, matches[best]
+
+    def on_complete(self, prompt, full_text, replica):
+        # The replica now holds prompt + reply, which the next turn will start with.
+        self.index.replace(prompt, full_text, replica)
+
+
+POLICIES = {p.name: p for p in (RoundRobin, LeastLoaded, PrefixRadix)}

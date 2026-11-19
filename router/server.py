@@ -134,12 +134,29 @@ def main() -> None:
     ap.add_argument("--replicas", help="comma-separated replica URLs (overrides --num-replicas/--base-port)")
     ap.add_argument("--port", type=int, default=8000, help="router port")
     ap.add_argument("--seed", type=int, default=0)
+    pr = ap.add_argument_group("prefix_radix options")
+    pr.add_argument("--lam", type=float, default=1.0, help="load penalty per in-flight request")
+    pr.add_argument("--min-match-chars", type=int, default=200, help="ignore shorter prefix matches")
+    pr.add_argument("--load-eps", type=float, default=0.25, help="bounded-load slack: cap = (1+eps) x average")
+    pr.add_argument("--cache-ram-mib", type=float, default=256,
+                    help="replicas' --cache-ram, used to estimate how much each replica can hold "
+                         "(0 = assume unlimited)")
     args = ap.parse_args()
 
     urls = (args.replicas.split(",") if args.replicas
             else [f"http://127.0.0.1:{args.base_port + i}" for i in range(args.num_replicas)])
-    app = build_app(urls, args.policy, seed=args.seed)
+
+    # MiB of KV cache -> tokens (~12 KB/token for Qwen2.5-0.5B, see docs/concepts.md) -> chars (~4/token).
+    capacity_chars = None
+    if args.cache_ram_mib > 0:
+        capacity_chars = int(args.cache_ram_mib * 1024 * 1024 / 12288 * 4)
+
+    app = build_app(urls, args.policy, seed=args.seed, lam=args.lam, min_match_chars=args.min_match_chars,
+                    load_eps=args.load_eps, capacity_chars=capacity_chars)
     print(f"Router on :{args.port}, policy={args.policy}, replicas={urls}")
+    if args.policy == "prefix_radix":
+        print(f"  lam={args.lam} min_match_chars={args.min_match_chars} load_eps={args.load_eps} "
+              f"capacity_chars={capacity_chars or 'unlimited'}")
     web.run_app(app, host="127.0.0.1", port=args.port, access_log=None, print=None)
 
 
