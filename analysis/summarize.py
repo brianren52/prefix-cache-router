@@ -146,8 +146,8 @@ def write_tables(rows: list[dict], out_dir: Path) -> str:
     lines = ["| " + " | ".join(h for _, h, _ in COLUMNS) + " |",
              "|" + "---|" * len(COLUMNS)]
     for r in rows:
-        cells = [STYLE.get(r["policy"], {}).get("label", r["policy"])] + \
-                [fmt(r.get(k), f) for k, _, f in COLUMNS[1:]]
+        label = STYLE[r["policy"]]["label"] if r["policy"] in STYLE else str(r["policy"])
+        cells: list[str] = [label] + [fmt(r.get(k), f or "f2") for k, _, f in COLUMNS[1:]]
         lines.append("| " + " | ".join(cells) + " |")
     md = "\n".join(lines)
     (out_dir / "summary.md").write_text(md + "\n")
@@ -223,7 +223,9 @@ def main() -> None:
     out_dir = Path(args.out) if args.out else Path("results") / raw.name
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    runs = [s for p in sorted(raw.glob("**/*.csv")) if (s := summarize_run(p))]
+    # Skip .partial.csv files left by an interrupted run_experiment.py.
+    csvs = [p for p in sorted(raw.glob("**/*.csv")) if not p.name.endswith(".partial.csv")]
+    runs = [s for p in csvs if (s := summarize_run(p))]
     if not runs:
         raise SystemExit(f"No measured requests found in {raw}")
     rows = aggregate(runs)
