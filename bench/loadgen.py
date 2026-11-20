@@ -50,7 +50,9 @@ async def send(http: ClientSession, url: str, prompt: str, n_predict: int) -> di
             row["replica"] = resp.headers.get("X-Replica", "")
             row["predicted_match_chars"] = resp.headers.get("X-Predicted-Match", "")
             if resp.status != 200:
-                row["error"] = f"HTTP {resp.status}"
+                body = (await resp.text())[:150].replace("\n", " ")
+                row["error"] = f"HTTP {resp.status}: {body}"
+                row["content"] = ""
                 return row
             buf = b""
             async for chunk in resp.content.iter_any():
@@ -111,7 +113,7 @@ async def run_session(sess: dict, trace: dict, args, run_start: float, http: Cli
             # (should stay near 0; if not, the client is the bottleneck).
             late_ms=round((send_at - scheduled) * 1000, 1) if k == 0 else "",
         )
-        reply = row.pop("content")
+        reply = row.pop("content", "")
         rows.append(row)
         if not row["ok"]:
             return  # can't build the next prompt without this reply
