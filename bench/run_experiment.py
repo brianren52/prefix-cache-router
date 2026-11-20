@@ -63,14 +63,17 @@ def start_router(args, policy: str) -> subprocess.Popen:
            "--num-replicas", str(args.replicas), "--port", str(args.router_port),
            "--cache-ram-mib", f"{args.cache_ram_mib:g}", "--min-load-cap", str(args.slots),
            *args.router_args.split()]
-    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    # Log to a file, not a pipe: an unread pipe fills up and would freeze the router.
+    log_path = Path("logs") / f"router-{policy}.log"
+    log_path.parent.mkdir(exist_ok=True)
+    with log_path.open("w") as log:
+        proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
     url = f"http://127.0.0.1:{args.router_port}"
     for _ in range(50):
         if healthy(url):
             return proc
         if proc.poll() is not None:
-            err = proc.stderr.read() if proc.stderr else ""
-            raise RuntimeError(f"Router exited:\n{err}")
+            raise RuntimeError(f"Router exited:\n{log_path.read_text()[-2000:]}")
         time.sleep(0.2)
     proc.terminate()
     raise RuntimeError("Router did not become healthy within 10s")
