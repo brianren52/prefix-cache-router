@@ -23,14 +23,16 @@ class ReplicaState:
     routed: int = 0          # total requests routed here
 
 
-def load_cap(replicas: list[ReplicaState], eps: float) -> int:
+def load_cap(replicas: list[ReplicaState], eps: float, floor: int = 1) -> int:
     """Max in-flight a replica may have *after* taking a new request.
 
     Bounded loads (Mirrokni et al. 2017): no replica may exceed (1 + eps) times
-    the average load, counting the request being placed.
+    the average load, counting the request being placed. `floor` keeps the cap
+    from dropping below a replica's slot count: a replica with free slots runs a
+    new request immediately, so excluding it only causes needless cache misses.
     """
     total = sum(r.inflight for r in replicas) + 1
-    return math.ceil((1 + eps) * total / len(replicas))
+    return max(floor, math.ceil((1 + eps) * total / len(replicas)))
 
 
 class Policy:
@@ -78,8 +80,12 @@ class PrefixRadix(Policy):
         score = matched_chars / prompt_chars − lam × inflight
     and the highest score wins (ties: less pending work, then random).
 
-    - lam = 1 means one queued request costs about as much as a full cache hit
+    - lam = 1 means one in-flight request costs about as much as a full cache hit
       saves. lam = 0 is pure cache affinity; large lam approaches least-loaded.
+      With several slots per replica, in-flight requests run in parallel rather
+      than queue, so lam ≈ 1 / slots is a better default (0.25 for 4 slots).
+    - min_load_cap: the bounded-load cap never goes below this (set it to the
+      slot count), so replicas with free slots are never excluded.
     - Matches shorter than min_match_chars count as 0, so a short shared start
       (e.g. a chat-template header) doesn't attract requests.
     - capacity_chars models each replica's cache size (LRU over whole prompts),
@@ -88,14 +94,15 @@ class PrefixRadix(Policy):
 
     name = "prefix_radix"
 
-    def __init__(self, n, lam=1.0, min_match_chars=200, load_eps=0.25, capacity_chars=None, **kw):
+    def __init__(self, n, lam=0.25, min_match_chars=200, load_eps=0.25, min_load_cap=4,
+                 capacity_chars=None, **kw):
         super().__init__(n, **kw)
-        self.lam, self.min_match, self.eps = lam, min_match_chars, load_eps
+        self.lam, self.min_match, self.eps, self.min_cap = lam, min_match_chars, load_eps, min_load_cap
         self.index = RadixIndex(n, capacity_chars=capacity_chars)
 
     def choose(self, prompt, replicas):
         matches = self.index.match(prompt)
-        cap = load_cap(replicas, self.eps)
+        cap = load_cap(replicas, self.eps, self.min_cap)
         best, best_key = None, None
         for i, rep in enumerate(replicas):
             if rep.inflight + 1 > cap:

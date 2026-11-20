@@ -61,7 +61,8 @@ def restart_replicas(args) -> None:
 def start_router(args, policy: str) -> subprocess.Popen:
     cmd = [sys.executable, "-m", "router.server", "--policy", policy,
            "--num-replicas", str(args.replicas), "--port", str(args.router_port),
-           "--cache-ram-mib", f"{args.cache_ram_mib:g}", *args.router_args.split()]
+           "--cache-ram-mib", f"{args.cache_ram_mib:g}", "--min-load-cap", str(args.slots),
+           *args.router_args.split()]
     proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
     url = f"http://127.0.0.1:{args.router_port}"
     for _ in range(50):
